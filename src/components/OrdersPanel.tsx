@@ -1,6 +1,9 @@
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
 import { api } from '../lib/alpaca'
-import { useState } from 'react'
+import { useState, useEffect, useMemo } from 'react'
+import { useLivePrices } from '../hooks/useLivePrices'
+
+const isOptionSymbol = (s: string) => /^[A-Z]{1,6}\d{6}[CP]\d{8}$/.test(s)
 
 type Order = {
   id: string
@@ -80,15 +83,20 @@ function OrderRow({ o, onCancel }: { o: Order; onCancel?: () => void }) {
 }
 
 // ── New order form ────────────────────────────────────────────────────────────
-function NewOrderForm({ onDone }: { onDone: () => void }) {
+function NewOrderForm({ onDone, defaultSymbol = '', defaultSide = 'buy' }: {
+  onDone: () => void; defaultSymbol?: string; defaultSide?: 'buy' | 'sell'
+}) {
   const qc = useQueryClient()
-  const [sym,   setSym]   = useState('')
-  const [side,  setSide]  = useState<'buy' | 'sell'>('buy')
+  const [sym,   setSym]   = useState(defaultSymbol)
+  const [side,  setSide]  = useState<'buy' | 'sell'>(defaultSide)
   const [type,  setType]  = useState<'market' | 'limit'>('market')
   const [qty,   setQty]   = useState('')
   const [limit, setLimit] = useState('')
   const [tif,   setTif]   = useState('day')
   const [err,   setErr]   = useState('')
+  const isOpt = isOptionSymbol(sym.trim().toUpperCase())
+
+  useEffect(() => { if (isOpt) setTif('day') }, [isOpt])
 
   const mutation = useMutation({
     mutationFn: () => api.placeOrder({
@@ -165,8 +173,8 @@ function NewOrderForm({ onDone }: { onDone: () => void }) {
             style={inp}
             value={sym}
             onChange={e => setSym(e.target.value.toUpperCase())}
-            placeholder="SPY"
-            maxLength={10}
+            placeholder="SPY or AAPL250117C00150000"
+            maxLength={21}
           />
         </div>
         <div style={{ flex: 1 }}>
@@ -205,6 +213,7 @@ function NewOrderForm({ onDone }: { onDone: () => void }) {
             value={tif}
             onChange={e => setTif(e.target.value)}
             style={{ ...inp, cursor: 'pointer' }}
+            disabled={isOpt}
           >
             <option value="day">DAY</option>
             <option value="gtc">GTC</option>
@@ -237,16 +246,170 @@ function NewOrderForm({ onDone }: { onDone: () => void }) {
   )
 }
 
+// ── Options chain ─────────────────────────────────────────────────────────────
+const chainInp: React.CSSProperties = {
+  background: '#0a0c0f', border: '1px solid #1e2229', color: '#c8cdd8',
+  fontSize: 11, padding: '3px 6px', borderRadius: 2, fontFamily: 'inherit', outline: 'none', width: 110,
+}
+const tradeBtn = (side: 'buy' | 'sell'): React.CSSProperties => ({
+  background: 'none', border: `1px solid ${side === 'buy' ? '#00e67660' : '#ff3d5760'}`,
+  color: side === 'buy' ? '#00e676' : '#ff3d57', fontSize: 8, fontWeight: 700,
+  padding: '1px 4px', cursor: 'pointer', borderRadius: 2, fontFamily: 'inherit',
+  marginRight: side === 'buy' ? 2 : 0,
+})
+const fmtP  = (n: number) => n > 0 ? n.toFixed(2) : '—'
+const fmtIV = (n: number) => n > 0 ? `${(n * 100).toFixed(0)}%` : '—'
+const fmtD  = (n: number) => n !== 0 ? n.toFixed(2) : '—'
+
+function OptionsChainTab({ onTrade }: { onTrade: (symbol: string, side: 'buy' | 'sell') => void }) {
+  const [input,  setInput]  = useState('')
+  const [sym,    setSym]    = useState('')
+  const [expiry, setExpiry] = useState('')
+
+  const { data: contractsData, isLoading, error } = useQuery({
+    queryKey: ['option-contracts', sym],
+    queryFn: () => api.optionContracts(sym),
+    enabled: !!sym,
+    staleTime: 60_000,
+  })
+
+  const contracts: any[] = contractsData?.option_contracts ?? []
+  const expiries = useMemo(
+    () => [...new Set(contracts.map((c: any) => c.expiration_date as string))].sort(),
+    [contracts],
+  )
+
+  useEffect(() => {
+    if (expiries.length) setExpiry(e => (e && expiries.includes(e) ? e : expiries[0]))
+  }, [expiries.join(',')])
+
+  const filtered = useMemo(() => contracts.filter((c: any) => c.expiration_date === expiry), [contracts, expiry])
+  const symbols  = useMemo(() => filtered.map((c: any) => c.symbol as string), [filtered])
+
+  const { data: snaps = {} } = useQuery<Record<string, any>>({
+    queryKey: ['chain-snaps', symbols.join(',')],
+    queryFn: () => api.optionSnapshotsBatch(symbols),
+    enabled: symbols.length > 0,
+    refetchInterval: 15_000,
+  })
+
+  const { trades, quotes } = useLivePrices(sym ? [sym] : [])
+  const q = quotes[sym]
+  const underlying = trades[sym]?.p || (q?.ap && q?.bp ? (q.ap + q.bp) / 2 : q?.ap || q?.bp || 0)
+
+  const rows = useMemo(() => {
+    const calls: Record<number, any> = {}
+    const puts:  Record<number, any> = {}
+    for (const c of filtered) (c.type === 'call' ? calls : puts)[parseFloat(c.strike_price)] = c
+    const strikes = [...new Set([...Object.keys(calls), ...Object.keys(puts)].map(Number))].sort((a, b) => a - b)
+    return strikes.map(strike => ({ strike, call: calls[strike], put: puts[strike] }))
+  }, [filtered])
+
+  const bid = (s: any) => s?.latestQuote?.bp ?? 0
+  const ask = (s: any) => s?.latestQuote?.ap ?? 0
+  const iv  = (s: any) => s?.impliedVolatility ?? 0
+  const dlt = (s: any) => s?.greeks?.delta ?? 0
+
+  const search = () => { const s = input.trim().toUpperCase(); if (s) { setSym(s); setExpiry('') } }
+  const sep = '2px solid #2a3040'
+
+  return (
+    <div style={{ display: 'flex', flexDirection: 'column', flex: 1, minHeight: 0, overflow: 'hidden' }}>
+      <div style={{ padding: '6px 8px', borderBottom: '1px solid #1e2229', display: 'flex', gap: 4, alignItems: 'center', flexShrink: 0 }}>
+        <input style={chainInp} placeholder="Underlying" value={input}
+          onChange={e => setInput(e.target.value.toUpperCase())}
+          onKeyDown={e => e.key === 'Enter' && search()} />
+        <button onClick={search} style={{ ...chainInp, width: 'auto', background: '#2979ff15', border: '1px solid #2979ff', color: '#2979ff', cursor: 'pointer', padding: '3px 10px' }}>
+          LOAD
+        </button>
+        {underlying > 0 && <span style={{ fontSize: 11, color: '#e8ecf4', marginLeft: 4 }}>{sym} ${underlying.toFixed(2)}</span>}
+      </div>
+
+      {expiries.length > 0 && (
+        <div style={{ padding: '4px 8px', borderBottom: '1px solid #1e2229', display: 'flex', gap: 4, flexWrap: 'wrap', flexShrink: 0, maxHeight: 54, overflowY: 'auto' }}>
+          {expiries.map(e => (
+            <button key={e} onClick={() => setExpiry(e)} style={{
+              background: expiry === e ? '#2979ff20' : 'transparent',
+              border: `1px solid ${expiry === e ? '#2979ff' : '#1e2229'}`,
+              color: expiry === e ? '#2979ff' : '#5a6070',
+              fontSize: 9, padding: '2px 6px', cursor: 'pointer', borderRadius: 2, fontFamily: 'inherit',
+            }}>{e}</button>
+          ))}
+        </div>
+      )}
+
+      {error ? (
+        <div style={{ padding: 12, color: '#ff3d57', fontSize: 11 }}>{String((error as any).message ?? error)}</div>
+      ) : isLoading ? (
+        <div style={{ padding: 20, textAlign: 'center', color: '#5a6070', fontSize: 11 }}>Loading…</div>
+      ) : !sym ? (
+        <div style={{ padding: 20, textAlign: 'center', color: '#3a4050', fontSize: 11 }}>Enter an underlying to view its options chain</div>
+      ) : rows.length === 0 ? (
+        <div style={{ padding: 20, textAlign: 'center', color: '#3a4050', fontSize: 11 }}>No contracts found</div>
+      ) : (
+        <div className="panel-body" style={{ overflow: 'auto' }}>
+          <table style={{ fontSize: 10 }}>
+            <thead>
+              <tr>
+                <th colSpan={5} style={{ color: '#00e676', borderRight: sep }}>CALLS</th>
+                <th style={{ background: '#1a1e26' }}>STRIKE</th>
+                <th colSpan={5} style={{ color: '#ff3d57', borderLeft: sep }}>PUTS</th>
+              </tr>
+              <tr>
+                <th>Bid</th><th>Ask</th><th>IV</th><th>Δ</th><th style={{ borderRight: sep }} />
+                <th style={{ background: '#1a1e26' }} />
+                <th style={{ borderLeft: sep }} /><th>Δ</th><th>IV</th><th>Bid</th><th>Ask</th>
+              </tr>
+            </thead>
+            <tbody>
+              {rows.map(({ strike, call, put }) => {
+                const cs = call ? snaps[call.symbol] : undefined
+                const ps = put  ? snaps[put.symbol]  : undefined
+                return (
+                  <tr key={strike}>
+                    <td className="up">{fmtP(bid(cs))}</td>
+                    <td className="white">{fmtP(ask(cs))}</td>
+                    <td className="warn">{fmtIV(iv(cs))}</td>
+                    <td className="up">{fmtD(dlt(cs))}</td>
+                    <td style={{ borderRight: sep, whiteSpace: 'nowrap', background: underlying > strike ? 'rgba(41,121,255,0.08)' : undefined }}>
+                      {call && <>
+                        <button onClick={() => onTrade(call.symbol, 'buy')}  style={tradeBtn('buy')}>B</button>
+                        <button onClick={() => onTrade(call.symbol, 'sell')} style={tradeBtn('sell')}>S</button>
+                      </>}
+                    </td>
+                    <td style={{ fontWeight: 700, color: '#e8ecf4', background: '#1a1e26', textAlign: 'center' }}>{strike.toFixed(2)}</td>
+                    <td style={{ borderLeft: sep, whiteSpace: 'nowrap', background: underlying > 0 && underlying < strike ? 'rgba(41,121,255,0.08)' : undefined }}>
+                      {put && <>
+                        <button onClick={() => onTrade(put.symbol, 'buy')}  style={tradeBtn('buy')}>B</button>
+                        <button onClick={() => onTrade(put.symbol, 'sell')} style={tradeBtn('sell')}>S</button>
+                      </>}
+                    </td>
+                    <td className="down">{fmtD(dlt(ps))}</td>
+                    <td className="warn">{fmtIV(iv(ps))}</td>
+                    <td className="up">{fmtP(bid(ps))}</td>
+                    <td className="white">{fmtP(ask(ps))}</td>
+                  </tr>
+                )
+              })}
+            </tbody>
+          </table>
+        </div>
+      )}
+    </div>
+  )
+}
+
 // ── Main component ────────────────────────────────────────────────────────────
 export function OrdersPanel() {
-  const [tab, setTab] = useState<'open' | 'all' | 'new'>('open')
+  const [tab, setTab] = useState<'open' | 'all' | 'chain' | 'new'>('open')
+  const [prefill, setPrefill] = useState<{ symbol: string; side: 'buy' | 'sell' } | null>(null)
   const qc = useQueryClient()
 
   const { data: orders = [] } = useQuery<Order[]>({
-    queryKey: ['orders', tab === 'new' ? 'open' : tab],
+    queryKey: ['orders', tab === 'all' ? 'all' : 'open'],
     queryFn: () => api.orders(tab === 'all' ? 'all' : 'open', 50),
     refetchInterval: 5000,
-    enabled: tab !== 'new',
+    enabled: tab === 'open' || tab === 'all',
   })
 
   const cancelMutation = useMutation({
@@ -254,9 +417,9 @@ export function OrdersPanel() {
     onSuccess: () => qc.invalidateQueries({ queryKey: ['orders'] }),
   })
 
-  const TabBtn = ({ id, label }: { id: 'open' | 'all' | 'new'; label: string }) => (
+  const TabBtn = ({ id, label }: { id: 'open' | 'all' | 'chain' | 'new'; label: string }) => (
     <button
-      onClick={() => setTab(id)}
+      onClick={() => { if (id === 'new') setPrefill(null); setTab(id) }}
       style={{
         background: 'none',
         border: 'none',
@@ -282,13 +445,21 @@ export function OrdersPanel() {
         <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
           <TabBtn id="open"  label="Open" />
           <TabBtn id="all"   label="Recent" />
+          <TabBtn id="chain" label="Options" />
           <TabBtn id="new"   label="+ New" />
-          {tab !== 'new' && <span className="dim">{orders.length}</span>}
+          {(tab === 'open' || tab === 'all') && <span className="dim">{orders.length}</span>}
         </div>
       </div>
 
       {tab === 'new' ? (
-        <NewOrderForm onDone={() => setTab('open')} />
+        <NewOrderForm
+          key={prefill?.symbol ?? 'manual'}
+          onDone={() => setTab('open')}
+          defaultSymbol={prefill?.symbol ?? ''}
+          defaultSide={prefill?.side ?? 'buy'}
+        />
+      ) : tab === 'chain' ? (
+        <OptionsChainTab onTrade={(symbol, side) => { setPrefill({ symbol, side }); setTab('new') }} />
       ) : (
         <div className="panel-body">
           {orders.length === 0 ? (
