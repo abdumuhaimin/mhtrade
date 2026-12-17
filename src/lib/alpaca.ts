@@ -57,6 +57,19 @@ export const api = {
   optionSnapshots: (contractSymbols: string[]) =>
     get(`${DATA}/v1beta1/options/snapshots?symbols=${contractSymbols.join(',')}&feed=indicative`),
 
+  optionContracts: (underlying: string) => {
+    const today = new Date().toISOString().slice(0, 10)
+    return get(`${BASE}/v2/options/contracts?underlying_symbols=${underlying}&status=active&expiration_date_gte=${today}&limit=1000`)
+  },
+  optionSnapshotsBatch: async (syms: string[]): Promise<Record<string, any>> => {
+    const chunks: string[][] = []
+    for (let i = 0; i < syms.length; i += 100) chunks.push(syms.slice(i, i + 100))
+    const results = await Promise.all(chunks.map(c =>
+      get(`${DATA}/v1beta1/options/snapshots?symbols=${c.join(',')}&feed=indicative`).then((r: any) => r.snapshots ?? {})
+    ))
+    return Object.assign({}, ...results)
+  },
+
   // Single-symbol bars for PriceChart — returns { bars: Bar[] }
   bars: async (symbol: string, timeframe = '1Day') => ({
     bars: await fetchYFBars(symbol, timeframe),
