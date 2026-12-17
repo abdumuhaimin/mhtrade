@@ -54,8 +54,11 @@ function GreeksTab() {
     const quote = snap?.latestQuote ?? {}
     const { underlying, expiry, optType, strike } = parseOptionSymbol(pos.symbol)
     const qty = parseFloat(pos.qty)
+    const dte = Math.round((Date.parse(expiry) - Date.parse(new Date().toISOString().slice(0, 10))) / 86_400_000)
+    const premium = parseFloat(pos.avg_entry_price) || 0
+    const breakEven = optType === 'P' ? strike - premium : strike + premium
     return {
-      symbol: pos.symbol, underlying, expiry, optType, strike, qty,
+      symbol: pos.symbol, underlying, expiry, optType, strike, qty, dte, breakEven,
       bid: quote.bp ?? 0, ask: quote.ap ?? 0, iv: snap?.impliedVolatility ?? 0,
       delta: greeks.delta ?? 0, gamma: greeks.gamma ?? 0,
       theta: greeks.theta ?? 0, vega: greeks.vega ?? 0,
@@ -84,7 +87,7 @@ function GreeksTab() {
               <thead>
                 <tr>
                   <th style={{ textAlign: 'left' }}>Contract</th>
-                  <th>Qty</th><th>Bid</th><th>Ask</th><th>IV%</th>
+                  <th>Qty</th><th>DTE</th><th>B/E</th><th>Bid</th><th>Ask</th><th>IV%</th>
                   <th>Δ</th><th>Γ</th><th>Θ</th><th>ν</th><th>P&L</th>
                 </tr>
               </thead>
@@ -98,6 +101,8 @@ function GreeksTab() {
                       </span>
                     </td>
                     <td className={r.qty < 0 ? 'down' : 'up'}>{r.qty}</td>
+                    <td className={r.dte <= 7 ? 'warn' : 'white'}>{r.dte}d</td>
+                    <td className="white">${r.breakEven.toFixed(2)}</td>
                     <td className="white">{r.bid > 0 ? `$${r.bid.toFixed(2)}` : '—'}</td>
                     <td className="white">{r.ask > 0 ? `$${r.ask.toFixed(2)}` : '—'}</td>
                     <td className="warn">{r.iv > 0 ? `${(r.iv * 100).toFixed(1)}%` : '—'}</td>
